@@ -1,93 +1,208 @@
 # go-tui-slim
 
-The terminal side of a Go program on Linux that asks a person for things,
-secrets among them, with the standard library and `golang.org/x/sys` alone:
-a full screen that redraws only what changed, questions on a terminal or
-from a pipe, the terminal given back on every way out, and secrets kept out
-of swap, core files and strings.
+A Go library for Linux programs that ask a person for things on a terminal -
+secrets among them. It gives a full-screen interface that redraws only what
+changed, a ready-made control panel, questions that work on a terminal or
+from a pipe, a terminal that is always given back as it was, and secrets
+kept out of swap, core files and Go strings. It uses the standard library and
+`golang.org/x/sys` alone.
 
-Used by kira (`kira control`), kira-vault (its control
-panel) and aSSH (the process lock). Part of the tpm2-trust workspace; owned by neither project.
+It is for developers of command-line tools that run as root, take PINs or
+passwords, and must not leave a broken terminal or a secret in memory behind.
 
-## tui: the screen
+## How it fits
+
+go-tui-slim is one part of [tpm2-trust](https://github.com/tpm2-trust) and
+owned by none of its projects: [kira](https://github.com/tpm2-trust/kira)
+uses it for `kira control`, [kira-vault](https://github.com/tpm2-trust/kira-vault)
+for its control panel, and [aSSH](https://github.com/tpm2-trust/assh) for
+the process lock before a PIN is read. It knows nothing of them: they pass
+their own texts, steps and buffers.
+
+## Packages
+
+| Package | What it does |
+|---|---|
+| `tui` | the full screen: raw keys, the alternate screen, frames redrawn row by row, text measured in terminal cells |
+| `panel` | a control panel on it: sections, their steps, each step's detail, the keys; the program supplies the content and runs the steps |
+| `prompt` | questions: a line, yes/no, a menu, a password read into a buffer the caller wipes |
+| `termguard` | a terminal's settings changed and restored on return and before a signal ends the process |
+| `secret` | secrets in memory: the process locked out of swap and not dumpable, locked buffers, wiping |
+
+Status: used by the projects above. Every exported function has a test;
+terminal behaviour is tested on a pty. There are no releases or tags yet,
+and no backwards compatibility: one API, the current.
+
+## Requirements and install
+
+- Go 1.26 or later, Linux.
+- `secret.LockProcess` needs `CAP_IPC_LOCK` or an unlimited `RLIMIT_MEMLOCK`
+  (see Security notes).
+
+```
+go get github.com/tpm2-trust/go-tui-slim
+```
+
+## Quick start
+
+Ask for a name and a PIN, the PIN into locked memory (`prompt`, `secret`):
 
 ```go
-t := tui.Open(os.Stdin, os.Stdout)     // the terminal
-if err := t.Enter(); err != nil { … }  // alternate screen, raw keys; given back on a signal too
-defer t.Leave()
-cols, rows, ok := t.Size()
-s := tui.NewScreen(os.Stdout, tui.Colour(), tui.GlyphsFor(tui.UTF8Locale()))
-s.Draw(rows, cols)                     // only the rows that changed
-k, ok, err := tui.NewReader(t.FD()).Read(50 * time.Millisecond)
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/tpm2-trust/go-tui-slim/prompt"
+	"github.com/tpm2-trust/go-tui-slim/secret"
+)
+
+func main() {
+	// First thing: keep the process out of swap and core files.
+	if err := secret.LockProcess(); err != nil {
+		log.Fatal(err)
+	}
+
+	p := prompt.New(os.Stdin, os.Stdout)
+	p.SecretBuffer = func() []byte {
+		b, err := secret.LockedBuffer(prompt.MaxSecret)
+		if err != nil {
+			log.Fatal(err)
+		}
+		return b
+	}
+
+	name, err := p.Input("Name", "What the machine is called", "", nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	pin, err := p.Password("PIN", "", nil) // a []byte in the locked buffer
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer secret.Wipe(pin)
+
+	fmt.Printf("%s: a PIN of %d bytes\n", name, len(pin))
+}
 ```
 
-Text is measured in the cells it takes (`Cells`, `Layout`, `Fit`, `Sanitize`,
-`StripSGR`); `Columns` puts panes side by side; `StartHush` keeps the
-process's own output off a frame while it is drawn, and hands it over after.
-
-## panel: a control panel
+A full screen that reads keys (`tui`):
 
 ```go
-err := panel.Run(src, panel.Config{In: os.Stdin, Help: keysHelp, Loading: "Looking ...", Again: "Looking again ..."})
+package main
+
+import (
+	"log"
+	"os"
+
+	"github.com/tpm2-trust/go-tui-slim/tui"
+)
+
+func main() {
+	t := tui.Open(os.Stdin, os.Stdout)
+	if err := t.Enter(); err != nil { // alternate screen, raw keys
+		log.Fatal(err)
+	}
+	defer t.Leave() // given back on a signal too
+
+	cols, _, _ := t.Size()
+	s := tui.NewScreen(os.Stdout, tui.Colour(), tui.GlyphsFor(tui.UTF8Locale()))
+	s.Draw([]string{tui.Fit("Hello - press any key", cols, "…")}, cols)
+	tui.NewReader(t.FD()).Read(-1) // wait for a key
+}
 ```
 
-Sections on the left, the selected section's steps and the selected step's
-detail on the right (what it does, how it stands, the command it equals, what
-it destroys), the keys at the bottom; side by side from 72 columns, one at a
-time below. The program gives the `Source`: the header, the sections and their
-steps, their collection in the background (`Collect`: functions the loop
-applies, so the state is the loop's alone), and `Run`, which runs a step with
-the screen given back. The frame is up before anything came. `State`'s `Key`
-and `Frame` are pure: a program's own model is tested on them without a
-terminal.
-
-## prompt: questions
+A control panel: the program is a `panel.Source` (`panel`):
 
 ```go
-p := prompt.New(os.Stdin, os.Stdout)
-name, err := p.Input("Name", "What the machine is called", "", nil)
-ok, err := p.Confirm("Go on?", "", false)
-v, err := prompt.Select(p, "Mode", "", []prompt.Option[string]{…}, "auto")
-pin, err := p.Password("PIN", "", nil)  // a []byte; the caller wipes it
-defer secret.Wipe(pin)
+package main
+
+import (
+	"log"
+	"os"
+
+	"github.com/tpm2-trust/go-tui-slim/panel"
+)
+
+// machine is the program's model: what the panel shows and runs.
+type machine struct{}
+
+func (machine) Header(loading bool) string { return "My machine" }
+func (machine) Checking() bool             { return false }
+func (machine) Sections(loading bool) []panel.Section {
+	return []panel.Section{{
+		Key: "net", Title: "Network",
+		Steps: []panel.Step{{Title: "Show addresses", Explain: "Lists the addresses", Command: "ip addr", Runnable: true}},
+	}}
+}
+func (machine) Collect() <-chan func() {
+	ch := make(chan func())
+	close(ch) // nothing to find out in the background
+	return ch
+}
+func (machine) Run(section, step int) { /* the screen is given back here */ }
+
+func main() {
+	if err := panel.Run(machine{}, panel.Config{In: os.Stdin, Help: "arrows, Enter, q"}); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
 
-On a terminal a prompt reads key by key (Ctrl-C, Ctrl-D, Esc cancel:
-`ErrCancelled`; a line too long is refused whole: `ErrTooLong`); from a pipe
-it reads one line and nothing past it. A menu takes the arrow keys on a
-terminal that says its width, numbers anywhere else.
-
-`Password` reads into `Prompter.SecretBuffer()` - a program that keeps its
-secrets in locked memory sets it (`secret.LockedBuffer`) - or, unset, a
-buffer of `MaxSecret` bytes. The answer is that buffer; no copy is made.
-
-## termguard: the terminal given back
+Change the terminal and have it given back (`termguard`):
 
 ```go
-restore, err := termguard.Hold{Change: func(t *unix.Termios) { … }, Flush: true}.Take(fd)
-defer restore()
+package main
+
+import (
+	"log"
+	"os"
+
+	"github.com/tpm2-trust/go-tui-slim/termguard"
+	"golang.org/x/sys/unix"
+)
+
+func main() {
+	// Echo off; restored on return and before a signal ends the process.
+	restore, err := termguard.Hold{
+		Change: func(t *unix.Termios) { t.Lflag &^= unix.ECHO },
+		Flush:  true,
+	}.Take(int(os.Stdin.Fd()))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer restore()
+	// ... read what must not be echoed
+}
 ```
 
-Given back on the caller's return and before a signal ends the process.
+## Security notes
 
-## secret: secrets in memory
+- **A secret is never a Go string.** `Password` returns a `[]byte` - the
+  buffer it read into, no copy - and the caller wipes it (`secret.Wipe`).
+- Call `secret.LockProcess` first. It needs `CAP_IPC_LOCK` or an unlimited
+  `RLIMIT_MEMLOCK` (`LimitMEMLOCK=infinity`, `--ulimit memlock=-1`); under a
+  finite limit without the capability it refuses rather than let the Go
+  runtime die later. The process is made not dumpable either way.
+- `termguard` drops unread input when it gives the terminal back (`Flush`),
+  so what was typed for a secret does not reach the shell.
 
-```go
-if err := secret.LockProcess(); err != nil { … }  // first thing: mlockall, not dumpable
-buf, err := secret.LockedBuffer(512)              // one buffer locked; err: it is not
-secret.Wipe(buf)                                  // to its full capacity
-```
+## Documentation
 
-`LockProcess` needs `CAP_IPC_LOCK` or an unlimited `RLIMIT_MEMLOCK`
-(`LimitMEMLOCK=infinity`, `--ulimit memlock=-1`); under a finite limit
-without the capability it refuses rather than let the Go runtime die at its
-next mapping. The process is not dumpable either way.
+- [docs/PACKAGES.md](docs/PACKAGES.md) - each package in detail: the
+  screen's text functions, the panel's layout and `Source`, how prompts read
+  on a terminal and from a pipe, the locked memory.
+- [docs/TESTING.md](docs/TESTING.md) - running the tests, and the privileged
+  one.
+- `go doc github.com/tpm2-trust/go-tui-slim/<package>` - the API reference.
 
-## Tests
+## Contributing and testing
 
-```
-GOWORK=off go test -count=1 ./...
-```
+`GOWORK=off go test -count=1 ./...`; the rules for changes are in
+[AGENTS.md](AGENTS.md), the tests in [docs/TESTING.md](docs/TESTING.md).
 
-The lock of the whole process is tested where it can be taken: as root, or
-with an unlimited `RLIMIT_MEMLOCK`; elsewhere that test says why it skips.
+## Licence
+
+BSD 3-Clause, see [LICENSE](LICENSE).
